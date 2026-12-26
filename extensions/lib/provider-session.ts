@@ -50,6 +50,7 @@ import {
   type AcpUsage,
 } from "./protocol.js";
 import {
+  addUsage,
   applyConfig,
   assertDirectory,
   decidePermission,
@@ -81,14 +82,6 @@ export interface ConversationSyncState {
   syncedInputCount: number;
   syncedInputFingerprint: string;
   syncedAssistantFingerprint: string;
-  /**
-   * Identity keys of user messages counted in `syncedInputCount` but never
-   * sent to the agent: mid-run steering messages that rode along in a
-   * resume call's transcript, which sends no prompt of its own. On restore
-   * they are prepended to the next delta so they are not skipped. Absent in
-   * records written before this field existed.
-   */
-  pendingUserKeys?: string[];
 }
 
 export interface PersistedVibeSession {
@@ -169,6 +162,12 @@ export interface VibeProviderTurnOptions {
   /** Pi session this turn belongs to; keeps concurrent sessions in one workspace apart. */
   sessionId?: string;
   messages: readonly Message[];
+  /**
+   * Whether Pi recorded this user message in its session. Extensions can append
+   * user-role notes to every request; those must not trigger a prompt of their
+   * own when a parked turn resumes. Omitted: every user message counts.
+   */
+  isRecordedMessage?: (message: UserMessage) => boolean;
   systemPrompt?: string;
   model: string;
   /** Model's context window in tokens, used to raise Vibe's auto_compact_threshold. */
@@ -336,13 +335,11 @@ interface WarmSession {
   sync?: ConversationSyncState;
   active?: ActiveTurnCallbacks;
   /**
-   * User messages that reached Pi's transcript while a Vibe turn was in
-   * flight but have not been sent to the agent yet (mid-run steering).
-   * Prepended to the next delta prompt so a resume cannot drop them.
+   * User messages that arrived alongside tool results. A resume answers the
+   * parked request and sends no prompt, so these wait for that request to
+   * finish and then go out as a follow-up prompt within the same Pi turn.
    */
-  pendingUserMessages: UserMessage[];
-  /** Identity keys of user messages already delivered in some prompt. */
-  sentUserKeys: Set<string>;
+  unsentUserMessages: UserMessage[];
   /** Session updates that arrived while a prompt was parked between Pi turns. */
   bufferedUpdates: AcpSessionUpdate[];
   /**
@@ -1029,10 +1026,6 @@ export class VibeSessionPool {
     // Mid-turn resume: Pi ran the action Vibe is waiting on, so answer the parked
     // request and pick the same Vibe turn back up instead of starting a new one.
     const waiting = this.sessions.get(key);
-    // Steering messages Pi recorded while a turn was in flight ride along in
-    // this transcript. Stash any the agent has not been sent yet, so a resume
-    // (which sends no prompt of its own) cannot drop them.
-    if (waiting) stashUnsentUserMessages(waiting, options.messages);
     if (waiting?.pending) {
       deliveries = matchDeliveries(options.messages, waiting.parks);
       // A resumed turn still runs under the capabilities negotiated at
@@ -1046,6 +1039,9 @@ export class VibeSessionPool {
         reusedSession = true;
         // The same request is still in flight; there is nothing new to prompt.
         promptText = undefined;
+        session.unsentUserMessages.push(
+          ...steeringMessages(options.messages, deliveries, options.isRecordedMessage),
+        );
         selection = {
           reason: "resumed",
           detail: "Pi's tool results resumed the turn that was parked on them",
@@ -1131,7 +1127,6 @@ export class VibeSessionPool {
         session = current;
         promptText = renderColdPrompt(systemPrompt, options.messages);
         promptDisclosureSlices.push(options.messages);
-        markTranscriptSent(session, options.messages);
         selection ??= {
           reason: "adopted",
           detail: "adopted the prewarmed agent before its first prompt",
@@ -1140,10 +1135,7 @@ export class VibeSessionPool {
         debugLog("session.reuse", { cwd: options.cwd, sessionId: current.sessionId });
         session = current;
         reusedSession = true;
-        const deltaMessages = takeDeltaMessages(
-          session,
-          options.messages.slice(current.sync.syncedInputCount + 1),
-        );
+        const deltaMessages = options.messages.slice(current.sync.syncedInputCount + 1);
         promptText = instructionsChanged
           ? renderInstructionsUpdatePrompt(systemPrompt, deltaMessages)
           : renderDeltaPrompt(deltaMessages);
@@ -1196,19 +1188,11 @@ export class VibeSessionPool {
         this.armIdleReap(key, session);
         promptText = renderColdPrompt(systemPrompt, options.messages);
         promptDisclosureSlices.push(options.messages);
-        markTranscriptSent(session, options.messages);
       }
     }
 
     if (restoredSync) {
-      // The restored session starts with no sent keys; the scan marks the
-      // synced prefix as sent and stashes the messages the sync point flags
-      // as pending (counted but never delivered), so this delta carries them.
-      stashUnsentUserMessages(session, options.messages);
-      const deltaMessages = takeDeltaMessages(
-        session,
-        options.messages.slice(restoredSync.syncedInputCount + 1),
-      );
+      const deltaMessages = options.messages.slice(restoredSync.syncedInputCount + 1);
       promptText = restoredSync.systemPromptFingerprint !== systemPromptFingerprint
         ? renderInstructionsUpdatePrompt(systemPrompt, deltaMessages)
         : renderDeltaPrompt(deltaMessages);
@@ -1240,12 +1224,14 @@ export class VibeSessionPool {
       session.attestation = retainKnownScope(session.attestation, fresh);
     }
 
-    const previousUsage = session.cumulativeUsage;
+    let previousUsage = session.cumulativeUsage;
     let latestUsage = previousUsage;
     let usageDelta: AcpUsage | undefined;
     let contextTokens: number | undefined;
     let text = "";
     let thinking = "";
+    /** A follow-up prompt was sent, so its reply needs a break from the previous one. */
+    let separateReply = false;
     /**
      * A `session/prompt` was written for this turn, or an earlier one is still
      * in flight for this session.
@@ -1291,8 +1277,12 @@ export class VibeSessionPool {
         session.lastUpdateAt = Date.now();
         session.lastStage = kind;
         if (kind === "agent_message_chunk") {
-          const chunk = stripAnsi(update.content?.text ?? "");
+          let chunk = stripAnsi(update.content?.text ?? "");
           if (!chunk) return;
+          if (separateReply) {
+            separateReply = false;
+            if (text) chunk = `\n\n${chunk}`;
+          }
           text += chunk;
           options.onTextDelta?.(chunk);
           return;
@@ -1353,19 +1343,7 @@ export class VibeSessionPool {
         emitPromptOmissions(slice, options.onDisclosure);
       }
       if (promptText !== undefined) {
-        // Vibe acts on a leading /command or /loop, a leading $skill, and any
-        // /skill mention outside code. Wrap those tokens in backticks so the
-        // prompt reaches the model literally.
-        const quoted = quoteVibeInvocations(promptText, session.commandNames);
-        if (quoted.remaining.length > 0) {
-          throw new VibeAcpError(
-            `Vibe prompt still contains an unquoted command token: /${quoted.remaining[0]!.name}`,
-          );
-        }
-        promptText = quoted.text;
-        if (quoted.quoted.total > 0) {
-          options.onDisclosure?.(vibeInvocationQuotedDisclosure(quoted.quoted));
-        }
+        promptText = quotePrompt(promptText, session.commandNames, options.onDisclosure);
       }
       if (promptText !== undefined) {
         const wanted: { mode?: string; model?: string; thinking?: string } = {};
@@ -1429,25 +1407,50 @@ export class VibeSessionPool {
       // agent has not even started thinking about.
       session.lastUpdateAt = Date.now();
       session.lastStage = undefined;
-      const boundary = await this.withIdleReport(session, options, () =>
-        this.awaitBoundary(session, options),
-      );
-      if (compactionIntercepted) {
-        throw new VibeAcpError(VIBE_COMPACTION_OVERFLOW_MESSAGE);
-      }
-      if (boundary.kind === "done") {
-        // The request is finished, so the next turn is a new prompt rather than
-        // a resume of this one.
-        session.pending = undefined;
-      }
+      let boundary: TurnBoundary;
+      for (;;) {
+        boundary = await this.withIdleReport(session, options, () =>
+          this.awaitBoundary(session, options),
+        );
+        if (compactionIntercepted) {
+          throw new VibeAcpError(VIBE_COMPACTION_OVERFLOW_MESSAGE);
+        }
+        if (boundary.kind === "done") {
+          // The request is finished, so the next turn is a new prompt rather than
+          // a resume of this one.
+          session.pending = undefined;
+        }
 
-      const boundaryUsage = boundary.kind === "done" ? boundary.usage : undefined;
-      // A prompt result covers this turn while the counters seen during it are
-      // session-cumulative; treating one as the other reports zero tokens spent.
-      const reconciled = reconcileTurnUsage(previousUsage, latestUsage, boundaryUsage);
-      latestUsage = reconciled.cumulative;
-      usageDelta = reconciled.perTurn;
-      session.cumulativeUsage = latestUsage;
+        const boundaryUsage = boundary.kind === "done" ? boundary.usage : undefined;
+        // A prompt result covers one prompt while the counters seen during it are
+        // session-cumulative; treating one as the other reports zero tokens spent.
+        // Each prompt is reconciled against its own baseline, then summed.
+        const reconciled = reconcileTurnUsage(previousUsage, latestUsage, boundaryUsage);
+        latestUsage = reconciled.cumulative;
+        usageDelta = addUsage(usageDelta, reconciled.perTurn);
+        session.cumulativeUsage = latestUsage;
+
+        if (boundary.kind === "parked" || boundary.cancelled) break;
+        const unsent = session.unsentUserMessages.splice(0);
+        if (unsent.length === 0) break;
+
+        // Pi counts these messages as part of this turn's input. Send them now:
+        // committing the sync point first would skip them for good, and waiting
+        // for the next turn would leave the user's correction unanswered.
+        if (options.signal?.aborted) throw new AcpAbortError("prompt");
+        emitPromptOmissions(unsent, options.onDisclosure);
+        const followUp = quotePrompt(
+          renderDeltaPrompt(unsent),
+          session.commandNames,
+          options.onDisclosure,
+        );
+        debugLog("prompt.steering", { sessionId: session.sessionId, messages: unsent.length });
+        previousUsage = latestUsage;
+        separateReply = true;
+        session.lastUpdateAt = Date.now();
+        session.lastStage = undefined;
+        this.startPrompt(session, followUp, options);
+      }
 
       if (boundary.kind === "parked") {
         // This Pi turn ends here. The next one delivers the results and resumes
@@ -1497,11 +1500,6 @@ export class VibeSessionPool {
             syncedInputCount: inputCount,
             syncedInputFingerprint: inputFingerprint,
             syncedAssistantFingerprint: fingerprintMessages([assistantMessage]),
-            // Stashed steering messages are counted in inputCount but not yet
-            // sent; persist their keys so a restore still delivers them.
-            ...(session.pendingUserMessages.length > 0
-              ? { pendingUserKeys: session.pendingUserMessages.map((message) => userMessageKey(message)) }
-              : {}),
           };
           if (this.onPersist) {
             try {
@@ -2069,9 +2067,8 @@ export class VibeSessionPool {
         launchKey,
         terminals,
         bufferedUpdates: [],
+        unsentUserMessages: [],
         toolTitles: new Map(),
-        pendingUserMessages: [],
-        sentUserKeys: new Set(),
         parks: new Map(),
         parkQueue: [],
         parkWaiters: [],
@@ -2296,6 +2293,49 @@ export function matchDeliveries(
   return deliveries;
 }
 
+type UserMessage = Extract<Message, { role: "user" }>;
+
+/**
+ * User messages Pi delivered together with the tool results that resume a turn.
+ *
+ * Pi appends steering after the results of the step it interrupted, so anything
+ * after the first delivered result is new to the agent. Anchoring on the result
+ * rather than on a message count keeps this correct when an extension compacts
+ * or rewrites the earlier transcript while the turn is parked.
+ */
+function steeringMessages(
+  messages: readonly Message[],
+  deliveries: ReadonlyArray<{ result: ToolResultMessage }>,
+  isRecorded: (message: UserMessage) => boolean = () => true,
+): UserMessage[] {
+  const first = deliveries[0];
+  if (!first) return [];
+  return messages
+    .slice(messages.indexOf(first.result) + 1)
+    .filter((message): message is UserMessage => message.role === "user" && isRecorded(message));
+}
+
+/**
+ * Make a prompt reach the model literally.
+ *
+ * Vibe acts on a leading /command or /loop, a leading $skill, and any /skill
+ * mention outside code, so those tokens are wrapped in backticks.
+ */
+function quotePrompt(
+  promptText: string,
+  commandNames: VibeCommandNames | undefined,
+  onDisclosure: VibeProviderTurnOptions["onDisclosure"],
+): string {
+  const quoted = quoteVibeInvocations(promptText, commandNames);
+  if (quoted.remaining.length > 0) {
+    throw new VibeAcpError(
+      `Vibe prompt still contains an unquoted command token: /${quoted.remaining[0]!.name}`,
+    );
+  }
+  if (quoted.quoted.total > 0) onDisclosure?.(vibeInvocationQuotedDisclosure(quoted.quoted));
+  return quoted.text;
+}
+
 /**
  * Whether the warm session can continue this transcript.
  *
@@ -2459,77 +2499,6 @@ export function fingerprintMessages(messages: readonly Message[]): string {
     hash.update("\0\n");
   }
   return hash.digest("hex");
-}
-
-type UserMessage = Extract<Message, { role: "user" }>;
-
-/**
- * Identity key for a user message: its full content and timestamp, hashed.
- * Cached per message object, since transcripts re-offer the same messages
- * turn after turn and image content is expensive to re-serialize.
- */
-const userMessageKeyCache = new WeakMap<UserMessage, string>();
-
-function userMessageKey(message: UserMessage): string {
-  const cached = userMessageKeyCache.get(message);
-  if (cached !== undefined) return cached;
-  const key = fingerprintText(JSON.stringify([message.content, message.timestamp]));
-  userMessageKeyCache.set(message, key);
-  return key;
-}
-
-/**
- * Stash user messages that reached the transcript without being sent to the
- * agent. Pi delivers mid-run steering messages inside the transcript of a
- * later call, and a resume call only answers parked tool requests — it sends
- * no prompt of its own. Without this stash those messages would be counted
- * as synced at the done boundary and skipped by every later delta.
- *
- * A session restored from a persisted sync point starts with no sent keys,
- * so the synced prefix counts as sent here — except the messages the sync
- * point flags as pending, which were counted but never delivered.
- */
-function stashUnsentUserMessages(session: WarmSession, messages: readonly Message[]): void {
-  const sync = session.sync;
-  messages.forEach((message, index) => {
-    if (message.role !== "user") return;
-    const key = userMessageKey(message);
-    if (session.sentUserKeys.has(key)) return;
-    if (sync && index <= sync.syncedInputCount && !sync.pendingUserKeys?.includes(key)) {
-      session.sentUserKeys.add(key);
-      return;
-    }
-    if (session.pendingUserMessages.some((stashed) => userMessageKey(stashed) === key)) return;
-    session.pendingUserMessages.push(message);
-  });
-}
-
-/**
- * The messages a delta prompt must carry: stashed mid-turn messages first
- * (they precede the slice in the transcript), then the slice itself,
- * deduplicated by identity. Everything taken is marked as sent.
- */
-function takeDeltaMessages(session: WarmSession, slice: readonly Message[]): Message[] {
-  const sliceKeys = new Set(
-    slice.flatMap((message) => (message.role === "user" ? [userMessageKey(message)] : [])),
-  );
-  const combined = [
-    ...session.pendingUserMessages.filter((message) => !sliceKeys.has(userMessageKey(message))),
-    ...slice,
-  ];
-  session.pendingUserMessages = [];
-  for (const message of combined) {
-    if (message.role === "user") session.sentUserKeys.add(userMessageKey(message));
-  }
-  return combined;
-}
-
-/** A cold prompt carries the whole transcript, so everything in it is sent. */
-function markTranscriptSent(session: WarmSession, messages: readonly Message[]): void {
-  session.pendingUserMessages = [];
-  for (const message of messages) {
-    if (message.role === "user") session.sentUserKeys.add(userMessageKey(message));
-  }
 }
 
 /** Render a full cold-start prompt from Pi's system prompt and conversation transcript. */

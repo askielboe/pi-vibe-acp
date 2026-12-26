@@ -2414,8 +2414,8 @@ test("a parked turn is not reaped while Pi still owes it an action", withTempDir
   }
 }));
 
-test("a user message steered mid-turn is delivered with the next delta", withTempDir(async (dir) => {
-  const pool = new VibeSessionPool();
+/** A turn parked on a client tool, plus what its tests need to steer and resume it. */
+async function parkedTurn(dir: string, behavior: "client-tools" | "client-tools-once", pool: VibeSessionPool) {
   const reportPath = join(dir, "report.json");
   const spec = {
     cwd: dir,
@@ -2423,104 +2423,119 @@ test("a user message steered mid-turn is delivered with the next delta", withTem
     permission: "approve" as const,
     capabilities: { fs: { writeTextFile: true } },
     command: process.execPath,
-    args: [FAKE_AGENT, "--behavior", "client-tools", "--report", reportPath],
+    args: [FAKE_AGENT, "--behavior", behavior, "--report", reportPath],
     timeoutMs: 5_000,
   };
-  // Distinct timestamps keep each message's identity key unique.
-  const user = (text: string, timestamp: number): Message => ({ role: "user", content: text, timestamp });
-  const reply = (text: string): AssistantMessage =>
-    ({
-      role: "assistant",
-      content: [{ type: "text", text }],
-      timestamp: Date.now(),
-    }) as unknown as AssistantMessage;
+  const opening = [systemMessage("Stay brief."), userMessage("do it")];
+  const first = await pool.runTurn({ ...spec, messages: opening });
+  const park = first.parks?.[0];
+  assert.ok(park, "the agent asked Pi to do nothing");
+  return {
+    spec,
+    input: [...opening, toolResultMessage(park.id, "Wrote note.txt")],
+    prompts: () => (JSON.parse(readFileSync(reportPath, "utf8")) as FakeReport).prompts,
+  };
+}
+
+function assistantReply(text: string): AssistantMessage {
+  return { role: "assistant", content: [{ type: "text", text }], timestamp: Date.now() } as unknown as AssistantMessage;
+}
+
+test("a message steered mid-turn is answered in the same turn and never resent", withTempDir(async (dir) => {
+  const records: unknown[] = [];
+  const pool = new VibeSessionPool({ onPersist: (record) => records.push(record) });
+  const restarted = new VibeSessionPool();
   try {
-    // Turn 1: the worker parks on a client tool Pi must execute.
-    const system = systemMessage("Stay brief.");
-    const opening = user("do it", 1);
-    const first = await pool.runTurn({ ...spec, messages: [system, opening] });
-    assert.equal(first.stopReason, "tool_use");
-    const park = first.parks?.[0];
-    assert.ok(park, "the agent asked Pi to do nothing");
-
-    // Pi runs the tool; while it does, the user steers with a new message.
-    // The resume call carries the tool result and the steering message, but
-    // only answers the parked request — it sends no prompt of its own.
-    const toolResult = toolResultMessage(park.id, "Wrote note.txt");
-    const steering = user("also clean up zed", 2);
-    const resumedInput = [system, opening, toolResult, steering];
-    const resumed = await pool.runTurn({ ...spec, messages: resumedInput });
+    const { spec, input, prompts } = await parkedTurn(dir, "client-tools-once", pool);
+    const steered = [...input, userMessage("also clean up zed")];
+    let streamed = "";
+    const resumed = await pool.runTurn({
+      ...spec,
+      messages: steered,
+      onTextDelta: (delta) => { streamed += delta; },
+    });
     assert.equal(resumed.stopReason, "end_turn");
-    const answer = reply(resumed.text);
+    assert.match(resumed.text, /^write=ok .*\n\nanswer 2$/s, "the two replies ran together");
+    assert.equal(streamed, resumed.text);
+    // Both prompts were spent in this Pi turn: 18 for the first, 30 for the second.
+    assert.equal(resumed.usageDelta?.totalTokens, 48);
+    assert.equal(resumed.cumulativeUsage?.totalTokens, 48);
+    const answer = assistantReply(resumed.text);
     resumed.commitSync(answer);
-
-    // The next turn must carry both the steering message and the new one: the
-    // resume counted the steering message as synced without ever sending it.
-    const followUp = user("next question", 3);
-    await pool.runTurn({ ...spec, messages: [...resumedInput, answer, followUp] });
-
     await pool.reset();
-    const report = JSON.parse(readFileSync(reportPath, "utf8")) as FakeReport;
-    assert.equal(report.prompts.length, 2, "the resume call sent a prompt of its own");
-    const delta = report.prompts[1];
-    assert.match(delta, /also clean up zed/, "the mid-turn steering message was dropped");
-    assert.match(delta, /next question/, "the new message was dropped");
+    assert.equal(prompts().length, 2);
+    assert.equal(prompts()[1], "also clean up zed");
+
+    // A new process restores from the persisted record; nothing is owed.
+    const persisted = parsePersistedVibeSession(records.at(-1));
+    assert.ok(persisted);
+    restarted.adoptPersisted(dir, undefined, persisted);
+    const next = await restarted.runTurn({
+      ...spec,
+      messages: [...steered, answer, userMessage("next question")],
+    });
+    assert.equal(next.reusedSession, true);
+    await restarted.reset();
+    assert.deepEqual(prompts(), ["next question"]);
+  } finally {
+    await pool.reset();
+    await restarted.reset();
+  }
+}));
+
+test("steering is delivered once each when the follow-up prompt parks too", withTempDir(async (dir) => {
+  const pool = new VibeSessionPool();
+  try {
+    const { spec, input, prompts } = await parkedTurn(dir, "client-tools", pool);
+    let messages: Message[] = [...input, userMessage("first correction")];
+    for (const next of ["second correction", undefined]) {
+      const turn = await pool.runTurn({ ...spec, messages });
+      const park = turn.parks?.[0];
+      assert.ok(park, "the follow-up prompt did not park");
+      messages = [...messages, assistantReply(turn.text), toolResultMessage(park.id, "Wrote note.txt")];
+      if (next) messages.push(userMessage(next));
+    }
+    const last = await pool.runTurn({ ...spec, messages });
+    assert.equal(last.stopReason, "end_turn");
+    await pool.reset();
+    assert.deepEqual(prompts().slice(1), ["first correction", "second correction"]);
   } finally {
     await pool.reset();
   }
 }));
 
-test("a steering message stashed mid-turn survives a worker restart", withTempDir(async (dir) => {
-  const pool = new VibeSessionPool({ idleReapMs: 60 });
-  const reportPath = join(dir, "report.json");
-  const spec = {
-    cwd: dir,
-    model: "fake-one",
-    permission: "approve" as const,
-    capabilities: { fs: { writeTextFile: true } },
-    command: process.execPath,
-    args: [FAKE_AGENT, "--behavior", "client-tools", "--report", reportPath],
-    timeoutMs: 5_000,
-  };
-  const user = (text: string, timestamp: number): Message => ({ role: "user", content: text, timestamp });
-  const reply = (text: string): AssistantMessage =>
-    ({
-      role: "assistant",
-      content: [{ type: "text", text }],
-      timestamp: Date.now(),
-    }) as unknown as AssistantMessage;
+test("cancelling the follow-up prompt drops the session", withTempDir(async (dir) => {
+  const pool = new VibeSessionPool();
   try {
-    const system = systemMessage("Stay brief.");
-    const opening = user("do it", 1);
-    const first = await pool.runTurn({ ...spec, messages: [system, opening] });
-    const park = first.parks?.[0];
-    assert.ok(park, "the agent asked Pi to do nothing");
-
-    const toolResult = toolResultMessage(park.id, "Wrote note.txt");
-    const steering = user("also clean up zed", 2);
-    const resumedInput = [system, opening, toolResult, steering];
-    const resumed = await pool.runTurn({ ...spec, messages: resumedInput });
-    assert.equal(resumed.stopReason, "end_turn");
-    const answer = reply(resumed.text);
-    resumed.commitSync(answer);
-
-    // The idle reap closes the worker. The persisted sync point must remember
-    // that the steering message was counted as synced but never sent.
-    await waitFor(() => pool.getStatus(dir) === undefined, "worker to be idle-reaped");
-
-    const followUp = user("next question", 3);
-    const restored = await pool.runTurn({ ...spec, messages: [...resumedInput, answer, followUp] });
-    assert.equal(restored.reusedSession, true);
-    assert.equal(pool.getLastDecision(dir)?.reason, "restored");
-
+    const { spec, input } = await parkedTurn(dir, "client-tools-once", pool);
+    const abort = new AbortController();
+    const result = await pool.runTurn({
+      ...spec,
+      messages: [...input, userMessage("hang")],
+      signal: abort.signal,
+      // The first reply is the last thing seen before the follow-up goes out.
+      onTextDelta: () => { setTimeout(() => abort.abort(), 200); },
+    });
+    assert.equal(result.cancelled, true);
+    assert.equal(pool.getStatus(dir), undefined, "a cancelled session stayed warm");
+  } finally {
     await pool.reset();
-    // The reaped worker's report was overwritten by the restored one, so the
-    // only prompt on record is the restored turn's delta.
-    const report = JSON.parse(readFileSync(reportPath, "utf8")) as FakeReport;
-    assert.equal(report.prompts.length, 1, "the restored turn replayed the transcript");
-    const delta = report.prompts[0];
-    assert.match(delta, /also clean up zed/, "the restart lost the stashed steering message");
-    assert.match(delta, /next question/, "the new message was dropped");
+  }
+}));
+
+test("a note an extension adds to one request does not trigger a follow-up prompt", withTempDir(async (dir) => {
+  const pool = new VibeSessionPool();
+  try {
+    const { spec, input, prompts } = await parkedTurn(dir, "client-tools-once", pool);
+    const steering = userMessage("real steering");
+    const note = userMessage("<working-notes>");
+    await pool.runTurn({
+      ...spec,
+      messages: [...input, steering, note],
+      isRecordedMessage: (message) => message === steering,
+    });
+    await pool.reset();
+    assert.deepEqual(prompts().slice(1), ["real steering"]);
   } finally {
     await pool.reset();
   }
