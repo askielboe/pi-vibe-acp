@@ -81,6 +81,14 @@ export interface ConversationSyncState {
   syncedInputCount: number;
   syncedInputFingerprint: string;
   syncedAssistantFingerprint: string;
+  /**
+   * Identity keys of user messages counted in `syncedInputCount` but never
+   * sent to the agent: mid-run steering messages that rode along in a
+   * resume call's transcript, which sends no prompt of its own. On restore
+   * they are prepended to the next delta so they are not skipped. Absent in
+   * records written before this field existed.
+   */
+  pendingUserKeys?: string[];
 }
 
 export interface PersistedVibeSession {
@@ -327,6 +335,14 @@ interface WarmSession {
   cumulativeUsage?: AcpUsage;
   sync?: ConversationSyncState;
   active?: ActiveTurnCallbacks;
+  /**
+   * User messages that reached Pi's transcript while a Vibe turn was in
+   * flight but have not been sent to the agent yet (mid-run steering).
+   * Prepended to the next delta prompt so a resume cannot drop them.
+   */
+  pendingUserMessages: UserMessage[];
+  /** Identity keys of user messages already delivered in some prompt. */
+  sentUserKeys: Set<string>;
   /** Session updates that arrived while a prompt was parked between Pi turns. */
   bufferedUpdates: AcpSessionUpdate[];
   /**
@@ -1013,6 +1029,10 @@ export class VibeSessionPool {
     // Mid-turn resume: Pi ran the action Vibe is waiting on, so answer the parked
     // request and pick the same Vibe turn back up instead of starting a new one.
     const waiting = this.sessions.get(key);
+    // Steering messages Pi recorded while a turn was in flight ride along in
+    // this transcript. Stash any the agent has not been sent yet, so a resume
+    // (which sends no prompt of its own) cannot drop them.
+    if (waiting) stashUnsentUserMessages(waiting, options.messages);
     if (waiting?.pending) {
       deliveries = matchDeliveries(options.messages, waiting.parks);
       // A resumed turn still runs under the capabilities negotiated at
@@ -1111,6 +1131,7 @@ export class VibeSessionPool {
         session = current;
         promptText = renderColdPrompt(systemPrompt, options.messages);
         promptDisclosureSlices.push(options.messages);
+        markTranscriptSent(session, options.messages);
         selection ??= {
           reason: "adopted",
           detail: "adopted the prewarmed agent before its first prompt",
@@ -1119,7 +1140,10 @@ export class VibeSessionPool {
         debugLog("session.reuse", { cwd: options.cwd, sessionId: current.sessionId });
         session = current;
         reusedSession = true;
-        const deltaMessages = options.messages.slice(current.sync.syncedInputCount + 1);
+        const deltaMessages = takeDeltaMessages(
+          session,
+          options.messages.slice(current.sync.syncedInputCount + 1),
+        );
         promptText = instructionsChanged
           ? renderInstructionsUpdatePrompt(systemPrompt, deltaMessages)
           : renderDeltaPrompt(deltaMessages);
@@ -1172,11 +1196,19 @@ export class VibeSessionPool {
         this.armIdleReap(key, session);
         promptText = renderColdPrompt(systemPrompt, options.messages);
         promptDisclosureSlices.push(options.messages);
+        markTranscriptSent(session, options.messages);
       }
     }
 
     if (restoredSync) {
-      const deltaMessages = options.messages.slice(restoredSync.syncedInputCount + 1);
+      // The restored session starts with no sent keys; the scan marks the
+      // synced prefix as sent and stashes the messages the sync point flags
+      // as pending (counted but never delivered), so this delta carries them.
+      stashUnsentUserMessages(session, options.messages);
+      const deltaMessages = takeDeltaMessages(
+        session,
+        options.messages.slice(restoredSync.syncedInputCount + 1),
+      );
       promptText = restoredSync.systemPromptFingerprint !== systemPromptFingerprint
         ? renderInstructionsUpdatePrompt(systemPrompt, deltaMessages)
         : renderDeltaPrompt(deltaMessages);
@@ -1465,6 +1497,11 @@ export class VibeSessionPool {
             syncedInputCount: inputCount,
             syncedInputFingerprint: inputFingerprint,
             syncedAssistantFingerprint: fingerprintMessages([assistantMessage]),
+            // Stashed steering messages are counted in inputCount but not yet
+            // sent; persist their keys so a restore still delivers them.
+            ...(session.pendingUserMessages.length > 0
+              ? { pendingUserKeys: session.pendingUserMessages.map((message) => userMessageKey(message)) }
+              : {}),
           };
           if (this.onPersist) {
             try {
@@ -2033,6 +2070,8 @@ export class VibeSessionPool {
         terminals,
         bufferedUpdates: [],
         toolTitles: new Map(),
+        pendingUserMessages: [],
+        sentUserKeys: new Set(),
         parks: new Map(),
         parkQueue: [],
         parkWaiters: [],
@@ -2420,6 +2459,77 @@ export function fingerprintMessages(messages: readonly Message[]): string {
     hash.update("\0\n");
   }
   return hash.digest("hex");
+}
+
+type UserMessage = Extract<Message, { role: "user" }>;
+
+/**
+ * Identity key for a user message: its full content and timestamp, hashed.
+ * Cached per message object, since transcripts re-offer the same messages
+ * turn after turn and image content is expensive to re-serialize.
+ */
+const userMessageKeyCache = new WeakMap<UserMessage, string>();
+
+function userMessageKey(message: UserMessage): string {
+  const cached = userMessageKeyCache.get(message);
+  if (cached !== undefined) return cached;
+  const key = fingerprintText(JSON.stringify([message.content, message.timestamp]));
+  userMessageKeyCache.set(message, key);
+  return key;
+}
+
+/**
+ * Stash user messages that reached the transcript without being sent to the
+ * agent. Pi delivers mid-run steering messages inside the transcript of a
+ * later call, and a resume call only answers parked tool requests — it sends
+ * no prompt of its own. Without this stash those messages would be counted
+ * as synced at the done boundary and skipped by every later delta.
+ *
+ * A session restored from a persisted sync point starts with no sent keys,
+ * so the synced prefix counts as sent here — except the messages the sync
+ * point flags as pending, which were counted but never delivered.
+ */
+function stashUnsentUserMessages(session: WarmSession, messages: readonly Message[]): void {
+  const sync = session.sync;
+  messages.forEach((message, index) => {
+    if (message.role !== "user") return;
+    const key = userMessageKey(message);
+    if (session.sentUserKeys.has(key)) return;
+    if (sync && index <= sync.syncedInputCount && !sync.pendingUserKeys?.includes(key)) {
+      session.sentUserKeys.add(key);
+      return;
+    }
+    if (session.pendingUserMessages.some((stashed) => userMessageKey(stashed) === key)) return;
+    session.pendingUserMessages.push(message);
+  });
+}
+
+/**
+ * The messages a delta prompt must carry: stashed mid-turn messages first
+ * (they precede the slice in the transcript), then the slice itself,
+ * deduplicated by identity. Everything taken is marked as sent.
+ */
+function takeDeltaMessages(session: WarmSession, slice: readonly Message[]): Message[] {
+  const sliceKeys = new Set(
+    slice.flatMap((message) => (message.role === "user" ? [userMessageKey(message)] : [])),
+  );
+  const combined = [
+    ...session.pendingUserMessages.filter((message) => !sliceKeys.has(userMessageKey(message))),
+    ...slice,
+  ];
+  session.pendingUserMessages = [];
+  for (const message of combined) {
+    if (message.role === "user") session.sentUserKeys.add(userMessageKey(message));
+  }
+  return combined;
+}
+
+/** A cold prompt carries the whole transcript, so everything in it is sent. */
+function markTranscriptSent(session: WarmSession, messages: readonly Message[]): void {
+  session.pendingUserMessages = [];
+  for (const message of messages) {
+    if (message.role === "user") session.sentUserKeys.add(userMessageKey(message));
+  }
 }
 
 /** Render a full cold-start prompt from Pi's system prompt and conversation transcript. */
